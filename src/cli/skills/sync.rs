@@ -146,6 +146,7 @@ impl SkillsSync {
         // some skill was there to link, and `dirs` kept it out of a directory
         let mut left_out = false;
         for sync in syncs {
+            sync.target.prepare_alias();
             let start = crate::skills::sync_start();
             let skills = crate::skills::scoped_skills(&config, sync.scope).await?;
             for missing in &skills.missing {
@@ -228,12 +229,18 @@ impl SkillsSync {
 /// their skills are not known now, so that a sync that started before this one
 /// does not remove them.
 fn keep_links(target: &SkillsTarget, unknown: &[UnknownSkills], unread: &[PathBuf], start: u64) {
+    // A prior sync may have published the alias before Git's excludes
+    // were writable. Finish its registration even with no skills to link.
+    if let Err(err) = target.link_alias() {
+        warn!("could not update .claude/skills: {err}");
+    }
     if unknown.is_empty() && unread.is_empty() {
         return;
     }
     let dir = &target.dir;
     let roots = crate::skills::link_roots();
-    if let Err(err) = crate::skills::sync_skills(dir, &[], unknown, unread, &roots, false, start) {
+    if let Err(err) = crate::skills::sync_skills(target, &[], unknown, unread, &roots, false, start)
+    {
         debug!(
             "could not record the links in {}: {err:#}",
             display_path(dir)
@@ -252,7 +259,7 @@ fn sync_one(
 ) -> Result<()> {
     let dir = &target.dir;
     let roots = crate::skills::link_roots();
-    let report = crate::skills::sync_skills(dir, skills, unknown, unread, &roots, prune, start)?;
+    let report = crate::skills::sync_skills(target, skills, unknown, unread, &roots, prune, start)?;
     if let Err(err) = target.link_alias() {
         warn!("could not update .claude/skills: {err}");
     }

@@ -65,6 +65,19 @@ exists first. Set `skills.dir` to pin a directory.
 `mise skills sync --global` uses the same setting under your home directory
 instead. An absolute directory is used as written.
 
+With no directory settings, global sync also creates the `~/.claude/skills`
+symlink when `~/.agents/skills` already exists, for example after
+`mise bootstrap` copies your dotfiles. It leaves any existing file, directory,
+or symlink at `~/.claude/skills` alone. To keep your global skills separate,
+set `skills.global_dirs = [".agents/skills"]` before the first global sync.
+Changing this setting leaves existing links in place. Any project that later
+writes to `~/.claude/skills` follows the link and shares its skills with
+agents that read `~/.agents/skills`. A global sync can replace a project link
+with a global skill of the same name, and `mise skills sync --global --prune`
+can remove project links absent from the global configuration. If you replace the symlink with a real directory,
+run default global sync again before opting out so Git sees your files.
+Use `git -C ~/.claude check-ignore -v skills` to check for a leftover rule.
+
 ### Link into several directories {#link-into-several-directories}
 
 Agents don't all read the same directory. List each one in
