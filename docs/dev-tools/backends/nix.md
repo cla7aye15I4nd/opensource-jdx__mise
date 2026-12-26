@@ -140,14 +140,49 @@ does not provide, select another backend explicitly.
 
 <span id="tools-that-do-not-work"></span>
 
-- Packages with an unfree license, or marked broken or insecure in nixpkgs.
-  mise ignores `NIXPKGS_ALLOW_UNFREE` and Nix's own configuration files.
+- Packages with an unfree license, or marked broken or insecure in nixpkgs. See
+  [Unfree packages](#unfree-packages).
 - Packages missing from `cache.nixos.org`. `nix:` tools are cache-only; local
   builds apply only to [flakes](#flakes).
 - Very large expressions that exceed mise's evaluation limits. The error
   reports when a package hits this limit.
 
 Use another [backend](/dev-tools/backends/) for these tools.
+
+#### Unfree packages {#unfree-packages}
+
+nixpkgs refuses unfree, broken, and insecure packages unless its configuration
+allows them, and mise keeps that default for `nix:` tools. A setting to allow
+them would rarely help: `nix:` tools are only downloaded from
+`cache.nixos.org`, which does not have most of these packages.
+
+mise also ignores `NIXPKGS_ALLOW_UNFREE` and Nix's own configuration files, so
+your environment does not change which packages a project gets.
+
+To use an unfree package from nixpkgs, allow it by name in your project's
+[flake](#flakes). mise builds it locally if the cache does not have it:
+
+```nix
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  outputs = { nixpkgs, ... }: let
+    systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
+  in {
+    devShells = nixpkgs.lib.genAttrs systems (system: let
+      pkgs = import nixpkgs {
+        inherit system;
+        config.allowUnfreePredicate = pkg:
+          builtins.elem (nixpkgs.lib.getName pkg) [ "terraform" ];
+      };
+    in {
+      default = pkgs.mkShell { packages = [ pkgs.terraform ]; };
+    });
+  };
+}
+```
+
+nixpkgs dropped Intel Macs in 26.11. On one, use the `nixpkgs-26.05-darwin`
+branch instead of `nixos-unstable` and add `"x86_64-darwin"` to `systems`.
 
 ## Use a local flake {#flakes}
 
@@ -618,7 +653,7 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 | Flake cannot find a newly created file        | Inside a Git repository, flakes see only tracked files; run `git add` on `flake.nix`, `flake.lock`, and imported files.                         |
 | Flake rejected as untrusted                   | Review the flake and run `mise trust .` (in paranoid `config` mode, add and trust a `mise.toml` instead).                                       |
 | Linux dev shell or local build fails to start | Install [Bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) via your distribution's package manager.                               |
-| Unfree, broken, or uncached `nix:` package    | `nix:` tools are cache-only and exclude unfree/broken packages; install the tool with another [backend](/dev-tools/backends/) instead.          |
+| Unfree, broken, or uncached `nix:` package    | Use another [backend](/dev-tools/backends/), or allow an [unfree package](#unfree-packages) in a flake. `nix:` tools are cache-only.            |
 | Path too long / `prefix cannot fit`           | Set `MISE_NIX_ROOT` to a short private directory you own outside `/nix` and mise's directories (for example `/mise`).                           |
 | Evaluation hits memory or recursion limits    | Pass `--large-eval` on `mise nix` commands after reviewing the flake (can use over 2 GiB of memory).                                            |
 | Store object damaged                          | Stop other mise commands, run `mise nix store repair <PATH>`, and reinstall listed tools with `mise install --force <tool>@<version>`.          |
