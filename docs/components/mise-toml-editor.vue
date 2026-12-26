@@ -1,16 +1,76 @@
 <script setup lang="ts">
+import type { EditorState } from "@codemirror/state";
+import type { createEditor } from "../.vitepress/mise-toml/editor.ts";
+import TomlTokens from "./toml-tokens.vue";
 // An editor for a mise.toml that knows the schema: hover a key or value to see what it is,
 // type for completions, and see problems as they are made. The editor itself loads after the
-// page, so until then, and without scripts, the config shows as plain text.
-import { defineAsyncComponent, onBeforeUnmount, onMounted, ref } from "vue";
+// page, so until then, and without scripts, the highlighted example stays visible.
+import {
+  defineAsyncComponent,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+} from "vue";
 import { copyText } from "./clipboard";
 import { PARAM, decode, encode, playgroundUrl } from "./playground-url";
 
+const PlaygroundToolbar = defineAsyncComponent(
+  () => import("./playground-toolbar.vue"),
+);
 const ProjectPreview = defineAsyncComponent(
   () => import("./project-preview.vue"),
 );
 const detail = ref<HTMLElement | null>(null);
+const inspecting = ref(false);
+function showDetail(card: HTMLElement | null) {
+  inspecting.value = !!card;
+  detail.value?.replaceChildren(...(card ? [card] : []));
+  if (card && props.share && window.matchMedia("(max-width: 820px)").matches) {
+    // The preview stacks below the editor. Reveal the card without taking focus.
+    void nextTick(() => detail.value?.scrollIntoView({ block: "nearest" }));
+  }
+}
+function backToEditor() {
+  editor?.view.focus();
+  root.value?.scrollIntoView({ block: "start" });
+}
+function goToPreview() {
+  previewPane.value?.focus({ preventScroll: true });
+  previewPane.value?.scrollIntoView({ block: "start" });
+}
 const previewText = ref("");
+const loadedConfig = ref<string>();
+const problems = ref<{ from: number; message: string }[]>();
+const previewPane = ref<HTMLElement>();
+const sample = ref("Build pipeline");
+function jump(pos: number) {
+  const view = editor?.view;
+  if (!view) return;
+  view.dispatch({
+    selection: { anchor: Math.min(pos, view.state.doc.length) },
+    scrollIntoView: true,
+  });
+  view.focus();
+  if (window.matchMedia("(max-width: 820px)").matches)
+    root.value?.scrollIntoView({ block: "start" });
+}
+// Keep undo history, cursor and edits independent for each example.
+let editor: Awaited<ReturnType<typeof createEditor>> | undefined;
+let drafts: Map<string, EditorState> | undefined;
+function replaceDoc(text: string, name: string) {
+  if (!editor) return;
+  const { view } = editor;
+  drafts ??= new Map();
+  drafts.set(sample.value, view.state);
+  sample.value = name;
+  problems.value = undefined;
+  clearCopy();
+  showDetail(null);
+  view.setState(drafts.get(name) ?? editor.createState(text));
+  previewText.value = current = view.state.doc.toString();
+  view.scrollDOM.scrollTop = 0;
+}
 const props = defineProps<{
   /** The config to start with. */
   code?: string;
@@ -29,7 +89,6 @@ const root = ref<HTMLElement>();
 const ready = ref(false);
 const failed = ref(false);
 const copied = ref("");
-let view: import("@codemirror/view").EditorView | undefined;
 // Set when the page leaves while the editor is still loading, so it is not attached afterwards.
 let unmounted = false;
 // A fenced block ends with a newline that a code block hides but an editor shows as a last blank line.
@@ -65,7 +124,11 @@ onMounted(async () => {
   let doc = initial;
   if (props.share) {
     const shared = new URLSearchParams(window.location.search).get(PARAM);
-    doc = (shared && decode(shared)) ?? doc;
+    if (shared !== null) loadedConfig.value = decode(shared);
+    if (loadedConfig.value !== undefined) {
+      doc = loadedConfig.value;
+      sample.value = "Shared config";
+    }
   }
   current = doc;
   if (props.share) previewText.value = doc;
@@ -78,20 +141,24 @@ onMounted(async () => {
       doc,
       readonly: props.readonly,
       compact: props.compact,
-      onInspect: (card) => {
-        if (detail.value) detail.value.replaceChildren(...(card ? [card] : []));
-      },
+      onInspect: showDetail,
+      onProblems: props.share
+        ? (items) => {
+            problems.value = items;
+          }
+        : undefined,
       onChange: (text) => {
+        problems.value = undefined;
         if (props.share) previewText.value = text;
         current = text;
-        copied.value = "";
+        clearCopy();
       },
     });
     if (unmounted) {
-      created.destroy();
+      created.view.destroy();
       return;
     }
-    view = created;
+    editor = created;
     ready.value = true;
   } catch (error) {
     failed.value = true;
@@ -102,11 +169,20 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   unmounted = true;
   stopObserving();
-  view?.destroy();
+  editor?.view.destroy();
 });
 
-async function copy(text: string, what: string) {
-  copied.value = (await copyText(text)) ? what : "";
+// A delayed clipboard response belongs to the revision that requested it.
+let copyRequest = 0;
+function clearCopy() {
+  copyRequest++;
+  copied.value = "";
+}
+async function copy(text: string, what: "link" | "config") {
+  clearCopy();
+  const request = copyRequest;
+  const ok = await copyText(text);
+  if (request === copyRequest) copied.value = ok ? what : what + "-failed";
 }
 
 function copyConfig() {
@@ -126,22 +202,49 @@ function openPlayground() {
   window.open(playgroundUrl(props.code ?? ""), "_blank", "noopener");
 }
 
-function reset() {
-  if (!view) return;
-  view.dispatch({
-    changes: { from: 0, to: view.state.doc.length, insert: props.code ?? "" },
-  });
+function reset(text?: string) {
+  editor?.reset(text);
 }
 </script>
 
 <template>
+  <PlaygroundToolbar
+    v-if="share && ready"
+    :text="previewText"
+    :original="initial"
+    :shared="loadedConfig"
+    :sample="sample"
+    :copied="copied"
+    @replace="replaceDoc"
+    @reset="reset"
+    @copy="copyConfig"
+    @share="copyLink"
+  />
   <div
     ref="root"
     class="mise-toml-editor"
     :class="{ ready, compact, titled: !!title }"
   >
+    <div v-if="share && ready" class="pane-heading">
+      <strong>mise.toml</strong>
+      <span v-if="!problems">Checking…</span>
+      <span v-else-if="!problems.length" class="checked"
+        >✓ No schema issues</span
+      >
+      <button
+        type="button"
+        v-else
+        class="issue"
+        @click="jump(problems[0].from)"
+      >
+        {{ problems.length }} {{ problems.length === 1 ? "issue" : "issues" }} ↓
+      </button>
+    </div>
     <div v-if="title" class="mte-title">{{ title }}</div>
-    <pre v-if="!ready" class="mte-fallback"><code>{{ initial }}</code></pre>
+    <pre
+      v-if="!ready"
+      class="mte-fallback"
+    ><code><TomlTokens :code="initial" /></code></pre>
     <div ref="host" class="mte-host" />
     <span v-if="compact" class="mte-corner">
       <button
@@ -172,7 +275,27 @@ function reset() {
         </svg>
       </button>
     </span>
-    <div v-if="ready && !compact" class="mte-toolbar">
+    <div v-if="ready && share" class="play-hints">
+      <button
+        v-for="(problem, i) in problems?.slice(0, 5)"
+        :key="i"
+        type="button"
+        class="issue"
+        @click="jump(problem.from)"
+      >
+        Line {{ previewText.slice(0, problem.from).split("\n").length }} ·
+        {{ problem.message }}
+      </button>
+      <span v-if="problems && problems.length > 5"
+        >Showing the first five issues.</span
+      >
+      <span
+        >Click a key to inspect it. <kbd>Ctrl</kbd> + <kbd>Space</kbd> suggests
+        keys.</span
+      >
+      <button type="button" class="jump" @click="goToPreview">Preview ↓</button>
+    </div>
+    <div v-if="ready && !compact && !share" class="mte-toolbar">
       <span class="mte-hint">
         {{
           readonly
@@ -184,28 +307,36 @@ function reset() {
         <button type="button" @click="copyConfig">
           {{ copied === "config" ? "Copied" : "Copy" }}
         </button>
-        <button v-if="share" type="button" @click="copyLink">
-          {{ copied === "link" ? "Link copied" : "Copy link" }}
-        </button>
-        <button v-if="!readonly" type="button" @click="reset">Reset</button>
+        <button v-if="!readonly" type="button" @click="reset()">Reset</button>
       </span>
     </div>
-    <div ref="detail" class="mte-detail" aria-live="polite" />
+    <div v-if="!share" ref="detail" class="mte-detail" aria-live="polite" />
     <p v-if="failed" class="mte-hint">
-      The editor did not load; the config above is plain text.
+      The editor could not load. You can still select and copy the example.
     </p>
   </div>
-  <ProjectPreview v-if="share && ready" :text="previewText" />
+  <div
+    v-if="share && ready"
+    class="preview-pane"
+    ref="previewPane"
+    tabindex="-1"
+  >
+    <div v-show="inspecting" class="pinned">
+      <button
+        type="button"
+        aria-label="Close key reference"
+        @click="showDetail(null)"
+      >
+        ×
+      </button>
+      <div ref="detail" class="mte-detail" aria-live="polite" />
+    </div>
+    <ProjectPreview :key="sample" :text="previewText" @back="backToEditor" />
+  </div>
 </template>
 
 <style>
 .mise-toml-editor {
-  --mte-heading: var(--vp-c-brand-1);
-  --mte-key: var(--vp-c-indigo-1);
-  --mte-string: var(--vp-c-green-1);
-  --mte-literal: var(--vp-c-yellow-1);
-  --mte-comment: var(--vp-c-text-3);
-  --mte-punctuation: var(--vp-c-text-2);
   margin: 16px 0;
 }
 
@@ -445,6 +576,7 @@ function reset() {
 /* Scoped to the editor: it sits in a code block, and `.vp-doc [class*='language-'] code`
    would make each of these a full-width block with the block's padding. */
 .mise-toml-editor .mte-card code,
+.preview-pane .mte-card code,
 .mise-toml-editor .cm-completionInfo code {
   display: inline;
   width: auto;
@@ -458,7 +590,8 @@ function reset() {
   line-height: inherit;
 }
 
-.mise-toml-editor .mte-card code.mte-chosen {
+.mise-toml-editor .mte-card code.mte-chosen,
+.preview-pane .mte-card code.mte-chosen {
   background: var(--vp-c-brand-soft);
   color: var(--vp-c-brand-1);
 }

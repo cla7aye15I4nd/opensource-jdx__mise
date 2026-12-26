@@ -1,3 +1,4 @@
+import { tokens } from "./mise-toml/highlight.ts";
 import { strFromU8, unzipSync } from "fflate";
 import { namedFiles } from "./project-archive.ts";
 import { projectConfig, runtimes } from "../components/setup-plan.ts";
@@ -15,7 +16,12 @@ import {
   sectionFor,
   commandsFor,
 } from "../components/related-commands.ts";
-import { graph, preview } from "../components/project-preview.ts";
+import {
+  graph,
+  preview,
+  playgroundExamples,
+  taskCommands,
+} from "../components/project-preview.ts";
 
 function page(path: string) {
   return readFileSync(new URL("../" + path + ".md", import.meta.url), "utf8");
@@ -163,4 +169,86 @@ test("all language combinations work in the playground", () => {
     for (const runtime of runtimes)
       assert.equal(config.includes(runtime.check), tools.includes(runtime));
   }
+});
+
+test("static TOML preserves the downloaded file and highlights multiline values", () => {
+  const source = projectConfig(["node", "go", "rust"]);
+  const parts = tokens(source);
+  assert.equal(parts.map((p) => p.text).join(""), source);
+  assert.deepEqual(
+    parts.filter((p) => p.kind === "heading").map((p) => p.text),
+    ["[tools]", "[tasks.versions]"],
+  );
+  assert.deepEqual(
+    parts.filter((p) => p.kind === "propertyName").map((p) => p.text),
+    ["node", "go", "rust", "run"],
+  );
+  assert.equal(parts.filter((p) => p.kind === "string").length, 6);
+  const nested = `  [[tools.node]]
+options = { "quoted.key" = true, values = [42, "# value"] } # note
+run = """
+echo "<tag>"
+"""
+`;
+  const result = tokens(nested);
+  assert.equal(result.map((p) => p.text).join(""), nested);
+  for (const [text, kind] of [
+    ["[[tools.node]]", "heading"],
+    ['"quoted.key"', "propertyName"],
+    ["true", "bool"],
+    ["42", "number"],
+    ['"# value"', "string"],
+    ["# note", "comment"],
+    ['echo "<tag>"', "string"],
+  ]) {
+    assert.equal(result.find((p) => p.text === text)?.kind, kind, text);
+  }
+});
+
+test("playground examples preview commands without executing them", () => {
+  const python = preview(playgroundExamples["Python tests"]);
+  assert.deepEqual(graph(python.tasks, "check").levels, [
+    ["test", "syntax"],
+    ["check"],
+  ]);
+  assert.deepEqual(taskCommands(python.tasks.get("test")).run, [
+    "python -m unittest discover",
+  ]);
+  const tools = preview(playgroundExamples["Tool versions"]);
+  assert.deepEqual(taskCommands(tools.tasks.get("versions")).run, [
+    "node --version",
+    "go version",
+    "rustc --version",
+  ]);
+  assert.deepEqual(taskCommands("echo hello").run, ["echo hello"]);
+  const shorthand = preview('[tasks]\ncheck = ["node --version", "npm test"]');
+  assert.deepEqual(taskCommands(shorthand.tasks.get("check")).run, [
+    "node --version",
+    "npm test",
+  ]);
+  const parallel = { parallel: ["cargo test", "cargo doc"] };
+  assert.deepEqual(taskCommands({ run: [parallel] }).run, [null]);
+  assert.deepEqual(
+    taskCommands({ run: ["echo start", parallel, "echo done"] }).run,
+    ["echo start", null, "echo done"],
+  );
+  assert.deepEqual(taskCommands({ depends: ["test"] }).run, []);
+  const dual = taskCommands({
+    run: "build.sh",
+    run_windows: ["build.cmd", parallel],
+  });
+  assert.deepEqual(dual.run, ["build.sh"]);
+  assert.deepEqual(dual.windows, ["build.cmd", null]);
+  assert.deepEqual(taskCommands({ run_windows: "test.cmd" }).windows, [
+    "test.cmd",
+  ]);
+  assert.deepEqual(taskCommands({ run_windows: [] }).windows, []);
+  assert.equal(taskCommands("test").windows, undefined);
+  assert.equal(
+    taskCommands({ file: "scripts/build.sh" }).file,
+    "scripts/build.sh",
+  );
+  const broken = preview(playgroundExamples["Dependency cycle"]);
+  assert.throws(() => graph(broken.tasks, "build"), /build → test → build/);
+  assert.equal(preview(playgroundExamples["Blank file"]).tasks.size, 0);
 });
